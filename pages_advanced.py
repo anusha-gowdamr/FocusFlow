@@ -1,11 +1,11 @@
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta, time as dt_time
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 from storage import save_user_data
-from scheduler import calculate_daily_streak
+from scheduler import calculate_daily_streak, generate_exam_study_planner
 
 
 def _today():
@@ -13,7 +13,7 @@ def _today():
 
 
 # ---------------------------------------------------------
-# 8. REMINDERS AND EXAM COUNTDOWN
+# 8. REMINDERS, EXAM COUNTDOWN & AUTO STUDY PLANNER
 # ---------------------------------------------------------
 def render_reminders_exams(username, user_data):
     st.markdown("### 🔔 Reminders & Exam Countdown")
@@ -85,43 +85,148 @@ def render_reminders_exams(username, user_data):
 
     if not exams:
         st.info("No exams added yet. Add your upcoming tests above to track days left and syllabus topics.")
+    else:
+        for ex in sorted(exams, key=lambda x: x["exam_date"]):
+            ex_dt = date.fromisoformat(ex["exam_date"])
+            days_left = (ex_dt - today).days
+            pending_topics = [tp for tp in ex.get("topics", []) if not tp["revised"]]
+
+            if days_left < 0:
+                badge_text = f"Completed ({abs(days_left)}d ago)"
+            elif days_left == 0:
+                badge_text = "🔥 EXAM IS TODAY!"
+            else:
+                badge_text = f"⏳ {days_left} day(s) left"
+
+            with st.container(border=True):
+                c_left, c_right = st.columns([0.82, 0.18])
+                c_left.markdown(
+                    f"**{ex['name']}** <span class='ff-badge'>{ex['subject']}</span> • "
+                    f"Date: `{ex['exam_date']}` • **{badge_text}** • Pending Topics: **{len(pending_topics)}**",
+                    unsafe_allow_html=True,
+                )
+                if c_right.button("🗑️ Remove", key=f"del_ex_{ex['id']}", use_container_width=True):
+                    user_data["exams"] = [item for item in exams if item["id"] != ex["id"]]
+                    save_user_data(username, user_data)
+                    st.rerun()
+
+                if ex.get("topics"):
+                    for idx, tp in enumerate(ex["topics"]):
+                        checked = st.checkbox(
+                            tp["name"],
+                            value=tp["revised"],
+                            key=f"ex_tp_{ex['id']}_{idx}",
+                        )
+                        if checked != tp["revised"]:
+                            ex["topics"][idx]["revised"] = checked
+                            save_user_data(username, user_data)
+                            st.rerun()
+
+    # --- AUTOMATIC STUDY PLANNER (ALL ADDED TASKS + CLOCK TIME SLOTS) ---
+    st.divider()
+    st.markdown("#### 🗓️ Auto Study Planner (All Your Added Tasks)")
+    st.caption(
+        "Tell FocusFlow your daily study start time, break duration, and hours per subject. "
+        "It builds a day-by-day timetable with exact time slots for **every pending task you added**."
+    )
+
+    upcoming_exams = [
+        ex for ex in exams if date.fromisoformat(ex["exam_date"]) >= today
+    ]
+    pending_tasks = [t for t in tasks if t.get("status") != "Completed"]
+
+    if not pending_tasks:
+        st.info("No pending tasks found in Task Management. Add your tasks first to generate a study planner.")
         return
 
-    for ex in sorted(exams, key=lambda x: x["exam_date"]):
-        ex_dt = date.fromisoformat(ex["exam_date"])
-        days_left = (ex_dt - today).days
-        pending_topics = [tp for tp in ex.get("topics", []) if not tp["revised"]]
+    with st.container(border=True):
+        t_col1, t_col2, t_col3 = st.columns([1.4, 1, 1])
+        daily_cap = t_col1.slider(
+            "Maximum total study hours per day",
+            min_value=1.0,
+            max_value=12.0,
+            value=4.0,
+            step=0.5,
+        )
+        start_time_input = t_col2.time_input(
+            "Daily Study Start Time",
+            value=dt_time(9, 0),
+        )
+        break_mins_input = t_col3.number_input(
+            "Break Between Sessions (mins)",
+            min_value=0,
+            max_value=60,
+            value=15,
+            step=5,
+        )
 
-        if days_left < 0:
-            badge_text = f"Completed ({abs(days_left)}d ago)"
-        elif days_left == 0:
-            badge_text = "🔥 EXAM IS TODAY!"
-        else:
-            badge_text = f"⏳ {days_left} day(s) left"
+        st.markdown("**How many hours per day can you spend on each subject?**")
+        hours_per_subject = {}
+        unique_subjects = sorted({t.get("subject", "General").strip() or "General" for t in pending_tasks})
+        cols = st.columns(min(3, len(unique_subjects)))
+        for idx, subj in enumerate(unique_subjects):
+            with cols[idx % len(cols)]:
+                hours_per_subject[subj] = st.number_input(
+                    f"{subj} (hrs/day)",
+                    min_value=0.0,
+                    max_value=8.0,
+                    value=1.5,
+                    step=0.5,
+                    key=f"planner_hrs_{subj}",
+                )
 
-        with st.container(border=True):
-            c_left, c_right = st.columns([0.82, 0.18])
-            c_left.markdown(
-                f"**{ex['name']}** <span class='ff-badge'>{ex['subject']}</span> • "
-                f"Date: `{ex['exam_date']}` • **{badge_text}** • Pending Topics: **{len(pending_topics)}**",
-                unsafe_allow_html=True,
+        if st.button("✨ Generate Study Planner", type="primary", use_container_width=True):
+            plan, warnings = generate_exam_study_planner(
+                upcoming_exams,
+                tasks,
+                hours_per_subject,
+                start_date=today,
+                daily_cap_hours=daily_cap,
+                daily_start_time=start_time_input.strftime("%H:%M"),
+                break_mins=int(break_mins_input),
             )
-            if c_right.button("🗑️ Remove", key=f"del_ex_{ex['id']}", use_container_width=True):
-                user_data["exams"] = [item for item in exams if item["id"] != ex["id"]]
-                save_user_data(username, user_data)
-                st.rerun()
+            st.session_state["generated_exam_plan"] = plan
+            st.session_state["generated_exam_warnings"] = warnings
 
-            if ex.get("topics"):
-                for idx, tp in enumerate(ex["topics"]):
-                    checked = st.checkbox(
-                        tp["name"],
-                        value=tp["revised"],
-                        key=f"ex_tp_{ex['id']}_{idx}",
-                    )
-                    if checked != tp["revised"]:
-                        ex["topics"][idx]["revised"] = checked
-                        save_user_data(username, user_data)
-                        st.rerun()
+    if "generated_exam_plan" in st.session_state:
+        plan = st.session_state["generated_exam_plan"]
+        warnings = st.session_state.get("generated_exam_warnings", [])
+
+        for w in warnings:
+            st.warning(w)
+
+        if not plan:
+            st.info("No study sessions could be scheduled. Check your daily study hour settings above.")
+        else:
+            st.success(f"Generated **{len(plan)} study session(s)** from all your pending tasks!")
+            grouped = {}
+            for item in plan:
+                grouped.setdefault(item["date"], []).append(item)
+
+            for d_iso, sessions in grouped.items():
+                total_m = sum(s["minutes"] for s in sessions)
+                with st.expander(
+                    f"📅 {d_iso} — Total: {round(total_m/60, 1)} hrs ({len(sessions)} session(s))",
+                    expanded=True,
+                ):
+                    for s in sessions:
+                        st.markdown(
+                            f"- 🕒 **`{s['time_slot']}`** — **{s['title']}** <span class='ff-badge'>{s['subject']}</span> "
+                            f"• `{s['minutes']} mins` *({s['exam']})*",
+                            unsafe_allow_html=True,
+                        )
+
+            if st.button("💾 Apply First Scheduled Date to My Tasks"):
+                first_slot_map = {}
+                for s in plan:
+                    if s["task_id"] not in first_slot_map:
+                        first_slot_map[s["task_id"]] = (s["date"], s["start_time"])
+                for t in user_data.get("tasks", []):
+                    if t["id"] in first_slot_map:
+                        t["date"], t["start_time"] = first_slot_map[t["id"]]
+                save_user_data(username, user_data)
+                st.success("Updated your tasks with their first planned dates and time slots! Check your Dashboard and Calendar.")
+                st.rerun()
 
 
 # ---------------------------------------------------------
@@ -181,7 +286,7 @@ def render_reports_insights(user_data):
     for t in completed_tasks:
         cd = t.get("completed_date")
         if cd:
-            all_day_mins[cd] = all_day_mins.get(cd, 0) + 15  # Count task completion activity
+            all_day_mins[cd] = all_day_mins.get(cd, 0) + 15
 
     start_sunday = today - timedelta(days=(today.weekday() + 1) % 7 + 77)
     z_matrix = [[0 for _ in range(12)] for _ in range(7)]
@@ -255,7 +360,6 @@ def render_reports_insights(user_data):
     st.markdown("#### 💡 Behavioral Insights")
     ic1, ic2, ic3 = st.columns(3)
 
-    # Most productive day of week
     weekday_totals = {}
     for d_str, mins in all_day_mins.items():
         wd = date.fromisoformat(d_str).strftime("%A")
@@ -263,7 +367,6 @@ def render_reports_insights(user_data):
     best_day = max(weekday_totals, key=weekday_totals.get) if weekday_totals else "Not enough data"
     ic1.info(f"**Most Productive Day:**  \n{best_day}")
 
-    # Most productive time slot
     slot_buckets = {"Morning (5am-12pm)": 0, "Afternoon (12pm-5pm)": 0, "Evening/Night (5pm-5am)": 0}
     for t in completed_tasks:
         hr = int(t["start_time"].split(":")[0])
@@ -276,7 +379,6 @@ def render_reports_insights(user_data):
     best_slot = max(slot_buckets, key=slot_buckets.get) if completed_tasks else "Not enough data"
     ic2.info(f"**Peak Productivity Window:**  \n{best_slot}")
 
-    # Most delayed subject (overdue or exceeded planned time)
     delay_counts = {}
     for t in tasks:
         is_overdue = t["status"] != "Completed" and date.fromisoformat(t["deadline"]) < today
@@ -330,7 +432,6 @@ def render_rewards(user_data):
     completed_sessions = len(logs)
     completed_tasks = len([t for t in tasks if t["status"] == "Completed"])
 
-    # --- VIRTUAL PLANT GROWTH ---
     stages = [
         (0, "🌰", "Dormant Seed", "Complete your first focus session to sprout your plant!"),
         (1, "🌱", "Tiny Sprout", "Your study habit has taken root. Keep watering it!"),
@@ -363,7 +464,6 @@ def render_rewards(user_data):
             prog = min(1.0, completed_sessions / max(1, next_threshold))
             st.progress(prog, text=f"Next growth stage at {next_threshold} sessions")
 
-    # --- UNLOCKABLE BADGES ---
     with right_p:
         st.markdown("#### 🎖️ Achievement Badges")
         badges = [
